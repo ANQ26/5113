@@ -1,13 +1,18 @@
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 from pydantic import BaseModel
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+import logging
 
 from products.product import Product, ProductCategory, ProductStatus
 from products.manager import product_manager
 from agents.personality import PersonalityType
-from .scorer import Scorer, ScoreWeights
+from .scorer import Scorer, ScoreWeights, BudgetRange
+from config.settings import settings
+
+
+logger = logging.getLogger(__name__)
 
 
 class MatchResult(BaseModel):
@@ -26,6 +31,9 @@ class MatchResult(BaseModel):
     estimated_deal_probability: float
     negotiation_rounds_estimate: int
     
+    price_fit_score: float
+    category_fit_score: float
+    
     matched_at: datetime
     
     def to_dict(self) -> Dict[str, Any]:
@@ -41,14 +49,96 @@ class MatchResult(BaseModel):
             "detailed_scores": self.detailed_scores,
             "estimated_deal_probability": self.estimated_deal_probability,
             "negotiation_rounds_estimate": self.negotiation_rounds_estimate,
+            "price_fit_score": self.price_fit_score,
+            "category_fit_score": self.category_fit_score,
             "matched_at": self.matched_at.isoformat()
         }
+
+
+class BuyerPreference(BaseModel):
+    buyer_id: Optional[str] = None
+    buyer_name: Optional[str] = None
+    
+    budget: float
+    personality: PersonalityType
+    
+    preferred_categories: List[ProductCategory] = []
+    excluded_categories: List[ProductCategory] = []
+    
+    min_price: Optional[float] = None
+    max_price: Optional[float] = None
+    ideal_price: Optional[float] = None
+    
+    min_condition: str = 'good'
+    
+    urgency: float = 0.5
+    
+    require_category_match: bool = False
+    require_price_in_budget: bool = True
 
 
 class Matcher:
     def __init__(self, scorer: Optional[Scorer] = None):
         self.scorer = scorer or Scorer()
         self._executor = ThreadPoolExecutor(max_workers=10)
+        self._match_cache: Dict[str, Tuple[MatchResult, datetime]] = {}
+        self._cache_ttl_seconds = 60
+    
+    def _is_in_price_range(self,
+                           product_price: float,
+                           preference: BuyerPreference) -> Tuple[bool, str]:
+        if product_price <= 0:
+            return False, "商品价格无效"
+        
+        if preference.min_price is not None and product_price < preference.min_price:
+            return False, f"价格低于最低价格 {preference.min_price}"
+        
+        if preference.max_price is not None and product_price > preference.max_price:
+            return False, f"价格高于最高价格 {preference.max_price}"
+        
+        if preference.require_price_in_budget:
+            if product_price > preference.budget:
+                over_budget = product_price - preference.budget
+                if over_budget > preference.budget * 0.2:
+                    return False, f"价格超出预算 {over_budget} 元"
+        
+        return True, "价格符合要求"
+    
+    def _is_in_category_range(self,
+                              product_category: ProductCategory,
+                              preference: BuyerPreference) -> Tuple[bool, str]:
+        if product_category in preference.excluded_categories:
+            return False, f"品类 {product_category.value} 被排除"
+        
+        if preference.require_category_match and preference.preferred_categories:
+            if product_category not in preference.preferred_categories:
+                return False, f"品类 {product_category.value} 不在偏好列表中"
+        
+        return True, "品类符合要求"
+    
+    def _filter_products(self,
+                        products: List[Product],
+                        preference: BuyerPreference) -> List[Product]:
+        filtered = []
+        excluded_reasons = []
+        
+        for product in products:
+            in_price, price_reason = self._is_in_price_range(product.listed_price, preference)
+            if not in_price:
+                excluded_reasons.append(f"{product.name}: {price_reason}")
+                continue
+            
+            in_category, category_reason = self._is_in_category_range(product.category, preference)
+            if not in_category:
+                excluded_reasons.append(f"{product.name}: {category_reason}")
+                continue
+            
+            filtered.append(product)
+        
+        if excluded_reasons:
+            logger.debug(f"过滤掉 {len(excluded_reasons)} 个商品: {excluded_reasons[:5]}...")
+        
+        return filtered
     
     def match_single(self,
                     buyer_budget: float,
@@ -57,57 +147,79 @@ class Matcher:
                     preferred_categories: List[ProductCategory] = None,
                     min_condition: str = 'good',
                     buyer_urgency: float = 0.5,
-                    seller_personality: PersonalityType = None) -> Optional[MatchResult]:
+                    seller_personality: PersonalityType = None,
+                    buyer_ideal_price: Optional[float] = None) -> Optional[MatchResult]:
         
-        if product.status != ProductStatus.AVAILABLE:
+        try:
+            if product.status != ProductStatus.AVAILABLE:
+                return None
+            
+            if buyer_budget < product.listed_price * 0.5:
+                return None
+            
+            if seller_personality is None:
+                import random
+                from agents.personality import PersonalityFactory
+                seller_personality = PersonalityFactory.random_personality().personality_type
+            
+            price_fit_score = self.scorer.calculate_budget_fit_score(
+                product_price=product.listed_price,
+                buyer_budget=buyer_budget,
+                buyer_personality=buyer_personality
+            )
+            
+            if price_fit_score <= 0.1:
+                return None
+            
+            category_score = self.scorer.calculate_category_score(
+                preferred_categories or [],
+                product.category
+            )
+            
+            detailed_scores = self.scorer.get_detailed_scores(
+                buyer_budget=buyer_budget,
+                product=product,
+                preferred_categories=preferred_categories or [],
+                min_condition=min_condition,
+                buyer_personality=buyer_personality,
+                seller_personality=seller_personality,
+                buyer_urgency=buyer_urgency
+            )
+            
+            total_score = detailed_scores['total_score']
+            
+            deal_probability = self._calculate_deal_probability(
+                total_score,
+                product.listed_price,
+                buyer_budget,
+                detailed_scores['personality_score']
+            )
+            
+            rounds_estimate = self._estimate_negotiation_rounds(
+                total_score,
+                detailed_scores['personality_score']
+            )
+            
+            return MatchResult(
+                product_id=product.product_id,
+                product_name=product.name,
+                product_category=product.category.value,
+                listed_price=product.listed_price,
+                market_price=product.market_price,
+                seller_id=product.seller_id,
+                seller_name=product.seller_name,
+                match_score=total_score,
+                detailed_scores=detailed_scores,
+                estimated_deal_probability=deal_probability,
+                negotiation_rounds_estimate=rounds_estimate,
+                price_fit_score=price_fit_score,
+                category_fit_score=category_score,
+                matched_at=datetime.now()
+            )
+        
+        except Exception as e:
+            logger.error(f"单个匹配失败: {e}")
             return None
-        
-        if buyer_budget < product.listed_price * 0.6:
-            return None
-        
-        if seller_personality is None:
-            import random
-            from agents.personality import PersonalityFactory
-            seller_personality = PersonalityFactory.random_personality().personality_type
-        
-        detailed_scores = self.scorer.get_detailed_scores(
-            buyer_budget=buyer_budget,
-            product=product,
-            preferred_categories=preferred_categories or [],
-            min_condition=min_condition,
-            buyer_personality=buyer_personality,
-            seller_personality=seller_personality,
-            buyer_urgency=buyer_urgency
-        )
-        
-        total_score = detailed_scores['total_score']
-        
-        deal_probability = self._calculate_deal_probability(
-            total_score,
-            product.listed_price,
-            buyer_budget,
-            detailed_scores['personality_score']
-        )
-        
-        rounds_estimate = self._estimate_negotiation_rounds(
-            total_score,
-            detailed_scores['personality_score']
-        )
-        
-        return MatchResult(
-            product_id=product.product_id,
-            product_name=product.name,
-            product_category=product.category.value,
-            listed_price=product.listed_price,
-            market_price=product.market_price,
-            seller_id=product.seller_id,
-            seller_name=product.seller_name,
-            match_score=total_score,
-            detailed_scores=detailed_scores,
-            estimated_deal_probability=deal_probability,
-            negotiation_rounds_estimate=rounds_estimate,
-            matched_at=datetime.now()
-        )
     
     def _calculate_deal_probability(self,
                                    match_score: float,
@@ -172,6 +284,69 @@ class MatchingEngine:
         self._match_history: List[Dict[str, Any]] = []
         self._lock = threading.RLock()
     
+    def find_matches_with_preference(self,
+                                     preference: BuyerPreference,
+                                     min_score: float = 0.4,
+                                     max_results: int = 15) -> List[MatchResult]:
+        try:
+            logger.info(f"开始匹配 - 买家预算: {preference.budget}, 性格: {preference.personality.value}")
+            
+            available_products = product_manager.list_products(
+                category=None,
+                status=ProductStatus.AVAILABLE,
+                min_price=preference.min_price,
+                max_price=preference.max_price
+            )
+            
+            if not available_products:
+                logger.warning("没有可用的商品进行匹配")
+                return []
+            
+            filtered_products = self.matcher._filter_products(
+                products=available_products,
+                preference=preference
+            )
+            
+            logger.info(f"筛选后商品数量: {len(filtered_products)} (原始: {len(available_products)})")
+            
+            if not filtered_products:
+                return []
+            
+            results = []
+            for product in filtered_products:
+                result = self.matcher.match_single(
+                    buyer_budget=preference.budget,
+                    buyer_personality=preference.personality,
+                    product=product,
+                    preferred_categories=preference.preferred_categories,
+                    min_condition=preference.min_condition,
+                    buyer_urgency=preference.urgency,
+                    buyer_ideal_price=preference.ideal_price
+                )
+                
+                if result and result.match_score >= min_score:
+                    results.append(result)
+            
+            results.sort(key=lambda x: (x.match_score, x.estimated_deal_probability, x.price_fit_score), reverse=True)
+            
+            top_results = results[:max_results]
+            
+            with self._lock:
+                for result in top_results:
+                    self._match_history.append({
+                        "timestamp": datetime.now().isoformat(),
+                        "buyer_budget": preference.budget,
+                        "buyer_personality": preference.personality.value,
+                        "match_result": result.to_dict()
+                    })
+            
+            logger.info(f"匹配完成 - 找到 {len(top_results)} 个匹配结果")
+            return top_results
+            
+        except Exception as e:
+            logger.error(f"匹配过程出错: {e}", exc_info=True)
+            return []
+    
     def find_matches_for_buyer(self,
                                 buyer_budget: float,
                                 buyer_personality: PersonalityType,
@@ -183,55 +358,22 @@ class MatchingEngine:
                                 min_score: float = 0.4,
                                 max_results: int = 15) -> List[MatchResult]:
         
-        available_products = product_manager.list_products(
-            category=None,
-            status=ProductStatus.AVAILABLE,
+        preference = BuyerPreference(
+            budget=buyer_budget,
+            personality=buyer_personality,
+            preferred_categories=preferred_categories or [],
+            min_condition=min_condition,
+            urgency=buyer_urgency,
             min_price=min_price,
-            max_price=max_price
+            max_price=max_price,
+            require_category_match=False
         )
         
-        if preferred_categories:
-            category_products = []
-            for cat in preferred_categories:
-                cat_products = product_manager.list_products(
-                    category=cat,
-                    status=ProductStatus.AVAILABLE,
-                    min_price=min_price,
-                    max_price=max_price
-                )
-                category_products.extend(cat_products)
-            
-            category_product_ids = {p.product_id for p in category_products}
-            other_products = [p for p in available_products if p.product_id not in category_product_ids]
-            
-            all_products = category_products + other_products
-        else:
-            all_products = available_products
-        
-        if not all_products:
-            return []
-        
-        results = self.matcher.batch_match(
-            buyer_budget=buyer_budget,
-            buyer_personality=buyer_personality,
-            products=all_products,
-            preferred_categories=preferred_categories,
-            min_condition=min_condition,
-            buyer_urgency=buyer_urgency,
+        return self.find_matches_with_preference(
+            preference=preference,
             min_score=min_score,
             max_results=max_results
         )
-        
-        with self._lock:
-            for result in results:
-                self._match_history.append({
-                    "timestamp": datetime.now().isoformat(),
-                    "buyer_budget": buyer_budget,
-                    "buyer_personality": buyer_personality.value,
-                    "match_result": result.to_dict()
-                })
-        
-        return results
     
     def get_recommendation(self,
                           buyer_budget: float,

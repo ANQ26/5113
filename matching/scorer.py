@@ -1,8 +1,10 @@
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List, Tuple
 from pydantic import BaseModel, Field
+import math
 
 from products.product import Product, ProductCategory
 from agents.personality import PersonalityType
+from config.settings import settings
 
 
 class ScoreWeights(BaseModel):
@@ -13,31 +15,139 @@ class ScoreWeights(BaseModel):
     urgency_weight: float = Field(ge=0.0, le=1.0, default=0.10)
 
 
+class BudgetRange(BaseModel):
+    min_price: Optional[float] = None
+    ideal_price: Optional[float] = None
+    max_price: float
+    budget: float
+
+
 class Scorer:
     def __init__(self, weights: Optional[ScoreWeights] = None):
         self.weights = weights or ScoreWeights()
+        self._price_cache: Dict[Tuple[float, float, float], float] = {}
+        self._category_cache: Dict[Tuple[str, str], float] = {}
     
     def calculate_price_score(self, 
                             buyer_budget: float,
                             product_price: float,
-                            product_market_price: float) -> float:
+                            product_market_price: float,
+                            buyer_ideal_price: Optional[float] = None,
+                            buyer_min_price: Optional[float] = None) -> float:
         if product_price <= 0:
             return 0.0
         
+        if buyer_budget <= 0:
+            return 0.0
+        
+        cache_key = (buyer_budget, product_price, product_market_price)
+        if cache_key in self._price_cache:
+            return self._price_cache[cache_key]
+        
+        if buyer_ideal_price is None:
+            buyer_ideal_price = min(product_price * 0.9, buyer_budget * 0.8)
+        
+        if product_price > buyer_budget:
+            over_budget_ratio = (product_price - buyer_budget) / max(buyer_budget, 1)
+            if over_budget_ratio > 0.2:
+                score = 0.0
+            else:
+                score = 0.2 * (1 - over_budget_ratio * 5)
+            self._price_cache[cache_key] = max(0.0, score)
+            return max(0.0, score)
+        
         price_ratio = buyer_budget / product_price
         
-        if price_ratio >= 1.0:
-            excess_ratio = min(2.0, price_ratio)
-            score = 0.5 + (excess_ratio - 1.0) * 0.25
+        ideal_diff = abs(product_price - buyer_ideal_price) / max(buyer_ideal_price, 1)
+        ideal_bonus = max(0.0, 0.3 * (1 - ideal_diff))
+        
+        if price_ratio >= 1.5:
+            base_score = 0.8
+        elif price_ratio >= 1.2:
+            base_score = 0.65
+        elif price_ratio >= 1.0:
+            base_score = 0.5
         else:
-            score = price_ratio * 0.5
+            base_score = 0.3 + (price_ratio * 0.2)
         
         market_ratio = product_price / product_market_price if product_market_price > 0 else 1.0
-        market_bonus = max(0.0, 0.3 * (1.0 - min(1.0, market_ratio - 1.0)))
         
-        final_score = min(1.0, score + market_bonus)
+        if market_ratio < 0.8:
+            market_bonus = 0.3
+        elif market_ratio < 1.0:
+            market_bonus = 0.15 * (1.0 - market_ratio)
+        elif market_ratio < 1.2:
+            market_bonus = 0.0
+        else:
+            market_bonus = -0.2 * (market_ratio - 1.2)
         
-        return max(0.0, final_score)
+        final_score = min(1.0, max(0.0, base_score + ideal_bonus + market_bonus))
+        
+        self._price_cache[cache_key] = final_score
+        return final_score
+    
+    def is_price_in_budget_range(self,
+                                 product_price: float,
+                                 buyer_budget: float,
+                                 min_price_multiplier: float = 0.5,
+                                 max_price_multiplier: float = 1.2) -> bool:
+        if product_price <= 0 or buyer_budget <= 0:
+            return False
+        
+        min_acceptable = min_price_multiplier * buyer_budget
+        max_acceptable = max_price_multiplier * buyer_budget
+        
+        return min_acceptable <= product_price <= max_acceptable
+    
+    def calculate_budget_fit_score(self,
+                                   product_price: float,
+                                   buyer_budget: float,
+                                   buyer_personality: PersonalityType) -> float:
+        if product_price <= 0 or buyer_budget <= 0:
+            return 0.0
+        
+        price_ratio = product_price / buyer_budget
+        
+        personality_factors = {
+            PersonalityType.STINGY: {
+                "ideal_ratio": 0.6,
+                "max_ratio": 0.85,
+                "strictness": 1.5
+            },
+            PersonalityType.GENEROUS: {
+                "ideal_ratio": 0.9,
+                "max_ratio": 1.15,
+                "strictness": 0.8
+            },
+            PersonalityType.RATIONAL: {
+                "ideal_ratio": 0.8,
+                "max_ratio": 1.05,
+                "strictness": 1.0
+            },
+            PersonalityType.IMPULSIVE: {
+                "ideal_ratio": 0.85,
+                "max_ratio": 1.25,
+                "strictness": 0.6
+            }
+        }
+        
+        factor = personality_factors.get(buyer_personality, personality_factors[PersonalityType.RATIONAL])
+        
+        if price_ratio > factor["max_ratio"]:
+            return 0.0
+        
+        if price_ratio <= factor["ideal_ratio"]:
+            return 1.0
+        
+        diff_from_ideal = price_ratio - factor["ideal_ratio"]
+        max_diff_from_ideal = factor["max_ratio"] - factor["ideal_ratio"]
+        
+        if max_diff_from_ideal <= 0:
+            return 0.0
+        
+        score = 1.0 - (diff_from_ideal / max_diff_from_ideal) ** factor["strictness"]
+        
+        return max(0.0, score)
     
     def calculate_category_score(self,
                                  preferred_categories: list,
