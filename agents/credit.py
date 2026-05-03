@@ -1,11 +1,13 @@
 """
-智能体信用评分系统
+智能体信用评分系统 - 异步安全版本
 根据智能体的历史行为计算信用评分，影响谈判策略
+
+重要：使用 asyncio.Lock 确保异步环境下的线程安全
 """
 from typing import Dict, Any, Optional, List
 from pydantic import BaseModel, Field
 from datetime import datetime, timedelta
-import threading
+import asyncio
 import logging
 import math
 
@@ -181,24 +183,62 @@ class AgentCreditProfile(BaseModel):
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat()
         }
+    
+    def get_strategy_adjustment_factors(self) -> Dict[str, float]:
+        rating = self.calculate_rating()
+        
+        adjustments = {
+            "aggressiveness_base": 0.5,
+            "compromise_base": 0.5,
+            "trust_base": 0.5,
+            "urgency_base": 0.0
+        }
+        
+        if rating == CreditRating.EXCELLENT:
+            adjustments["aggressiveness_base"] = 0.4
+            adjustments["compromise_base"] = 0.7
+            adjustments["trust_base"] = 0.9
+        elif rating == CreditRating.GOOD:
+            adjustments["aggressiveness_base"] = 0.45
+            adjustments["compromise_base"] = 0.6
+            adjustments["trust_base"] = 0.75
+        elif rating == CreditRating.FAIR:
+            adjustments["aggressiveness_base"] = 0.55
+            adjustments["compromise_base"] = 0.45
+            adjustments["trust_base"] = 0.5
+        elif rating == CreditRating.POOR:
+            adjustments["aggressiveness_base"] = 0.7
+            adjustments["compromise_base"] = 0.3
+            adjustments["trust_base"] = 0.25
+            adjustments["urgency_base"] = 0.15
+        
+        success_rate = self.get_success_rate()
+        if success_rate > 0.8:
+            adjustments["trust_base"] = min(0.95, adjustments["trust_base"] + 0.1)
+        elif success_rate < 0.3:
+            adjustments["trust_base"] = max(0.1, adjustments["trust_base"] - 0.2)
+            adjustments["aggressiveness_base"] = min(0.9, adjustments["aggressiveness_base"] + 0.15)
+        
+        return adjustments
 
 
-class CreditScoringEngine:
+class AsyncCreditScoringEngine:
     def __init__(self):
         self._profiles: Dict[str, AgentCreditProfile] = {}
         self._transactions: Dict[str, TransactionRecord] = {}
-        self._lock = threading.RLock()
+        
+        self._lock: asyncio.Lock = asyncio.Lock()
         
         self._min_transactions_for_rating = 3
-        self._max_transaction_age_days = 365
+        self._max_stored_records = 5000
     
-    def get_or_create_profile(self,
-                             agent_id: str,
-                             agent_name: str,
-                             agent_role: str,
-                             personality_type: str) -> AgentCreditProfile:
+    async def get_or_create_profile(self,
+                                     agent_id: str,
+                                     agent_name: str,
+                                     agent_role: str,
+                                     personality_type: str) -> AgentCreditProfile:
         
-        with self._lock:
+        async with self._lock:
             if agent_id not in self._profiles:
                 profile = AgentCreditProfile(
                     agent_id=agent_id,
@@ -211,28 +251,36 @@ class CreditScoringEngine:
             
             return self._profiles[agent_id]
     
-    def record_transaction(self,
-                           transaction_id: str,
-                           agent_id: str,
-                           agent_name: str,
-                           agent_role: str,
-                           personality_type: str,
-                           counterpart_id: str,
-                           product_id: str,
-                           product_category: str,
-                           initial_price: float,
-                           final_price: float,
-                           negotiation_rounds: int,
-                           negotiation_duration_seconds: float,
-                           success: bool,
-                           was_initiator: bool = False,
-                           opponent_feedback_score: Optional[float] = None) -> bool:
+    async def record_transaction(self,
+                                  transaction_id: str,
+                                  agent_id: str,
+                                  agent_name: str,
+                                  agent_role: str,
+                                  personality_type: str,
+                                  counterpart_id: str,
+                                  product_id: str,
+                                  product_category: str,
+                                  initial_price: float,
+                                  final_price: float,
+                                  negotiation_rounds: int,
+                                  negotiation_duration_seconds: float,
+                                  success: bool,
+                                  was_initiator: bool = False,
+                                  opponent_feedback_score: Optional[float] = None) -> bool:
         
         try:
-            with self._lock:
+            async with self._lock:
                 if transaction_id in self._transactions:
                     logger.warning(f"交易记录已存在: {transaction_id}")
                     return False
+                
+                if len(self._transactions) >= self._max_stored_records:
+                    sorted_ids = sorted(
+                        self._transactions.keys(),
+                        key=lambda tid: self._transactions[tid].created_at
+                    )
+                    for old_id in sorted_ids[:len(sorted_ids) // 2]:
+                        del self._transactions[old_id]
                 
                 record = TransactionRecord(
                     transaction_id=transaction_id,
@@ -253,12 +301,15 @@ class CreditScoringEngine:
                 
                 self._transactions[transaction_id] = record
                 
-                profile = self.get_or_create_profile(
-                    agent_id=agent_id,
-                    agent_name=agent_name,
-                    agent_role=agent_role,
-                    personality_type=personality_type
-                )
+                if agent_id not in self._profiles:
+                    self._profiles[agent_id] = AgentCreditProfile(
+                        agent_id=agent_id,
+                        agent_name=agent_name,
+                        agent_role=agent_role,
+                        personality_type=personality_type
+                    )
+                
+                profile = self._profiles[agent_id]
                 
                 profile.total_transactions += 1
                 
@@ -285,7 +336,7 @@ class CreditScoringEngine:
                 if transaction_id not in profile.transaction_history:
                     profile.transaction_history.append(transaction_id)
                 
-                profile.credit_score = self._calculate_credit_score(profile)
+                profile.credit_score = await self._calculate_credit_score_async(profile)
                 profile.credit_rating = profile.calculate_rating()
                 
                 logger.info(f"记录交易: {transaction_id}, 智能体: {agent_name}, 成功: {success}, 信用分: {profile.credit_score:.1f}")
@@ -296,11 +347,9 @@ class CreditScoringEngine:
             logger.error(f"记录交易失败: {e}", exc_info=True)
             return False
     
-    def _calculate_credit_score(self, profile: AgentCreditProfile) -> float:
+    async def _calculate_credit_score_async(self, profile: AgentCreditProfile) -> float:
         if profile.total_transactions == 0:
             return 50.0
-        
-        base_score = 50.0
         
         success_rate = profile.get_success_rate()
         success_score = success_rate * 100 * CreditFactor.DEAL_SUCCESS_RATE_WEIGHT
@@ -353,80 +402,77 @@ class CreditScoringEngine:
         
         return total_score
     
-    def get_credit_profile(self, agent_id: str) -> Optional[AgentCreditProfile]:
-        with self._lock:
+    async def get_credit_profile(self, agent_id: str) -> Optional[AgentCreditProfile]:
+        async with self._lock:
             return self._profiles.get(agent_id)
     
-    def get_credit_score(self, agent_id: str) -> float:
-        profile = self.get_credit_profile(agent_id)
+    async def get_credit_score(self, agent_id: str) -> float:
+        profile = await self.get_credit_profile(agent_id)
         if profile:
             return profile.credit_score
         return 50.0
     
-    def get_credit_rating(self, agent_id: str) -> CreditRating:
-        profile = self.get_credit_profile(agent_id)
+    async def get_credit_rating(self, agent_id: str) -> CreditRating:
+        profile = await self.get_credit_profile(agent_id)
         if profile:
             return profile.calculate_rating()
         return CreditRating.UNRATED
     
-    def get_negotiation_strategy_adjustment(self,
-                                           agent_id: str,
-                                           counterpart_id: str) -> Dict[str, float]:
-        agent_profile = self.get_credit_profile(agent_id)
-        counterpart_profile = self.get_credit_profile(counterpart_id)
+    async def get_negotiation_strategy_adjustment(self,
+                                                     agent_id: str,
+                                                     counterpart_id: str) -> Dict[str, float]:
         
-        adjustments = {
+        agent_profile = await self.get_credit_profile(agent_id)
+        counterpart_profile = await self.get_credit_profile(counterpart_id)
+        
+        base_adjustments = {
             "aggressiveness_adjustment": 0.0,
             "compromise_adjustment": 0.0,
             "trust_factor": 0.5,
             "urgency_adjustment": 0.0
         }
         
+        if agent_profile:
+            agent_factors = agent_profile.get_strategy_adjustment_factors()
+            base_adjustments["aggressiveness_adjustment"] = agent_factors["aggressiveness_base"] - 0.5
+            base_adjustments["compromise_adjustment"] = agent_factors["compromise_base"] - 0.5
+        
         if counterpart_profile:
-            counterpart_rating = counterpart_profile.calculate_rating()
+            counterpart_rating = await self.get_credit_rating(counterpart_id)
             counterpart_success_rate = counterpart_profile.get_success_rate()
             
             if counterpart_rating == CreditRating.EXCELLENT:
-                adjustments["trust_factor"] = 0.9
-                adjustments["compromise_adjustment"] = 0.1
+                base_adjustments["trust_factor"] = 0.9
+                base_adjustments["compromise_adjustment"] += 0.1
             elif counterpart_rating == CreditRating.GOOD:
-                adjustments["trust_factor"] = 0.75
-                adjustments["compromise_adjustment"] = 0.05
+                base_adjustments["trust_factor"] = 0.75
+                base_adjustments["compromise_adjustment"] += 0.05
             elif counterpart_rating == CreditRating.FAIR:
-                adjustments["trust_factor"] = 0.5
-                adjustments["aggressiveness_adjustment"] = 0.1
+                base_adjustments["trust_factor"] = 0.5
+                base_adjustments["aggressiveness_adjustment"] += 0.1
             elif counterpart_rating == CreditRating.POOR:
-                adjustments["trust_factor"] = 0.25
-                adjustments["aggressiveness_adjustment"] = 0.2
-                adjustments["urgency_adjustment"] = 0.15
+                base_adjustments["trust_factor"] = 0.25
+                base_adjustments["aggressiveness_adjustment"] += 0.2
+                base_adjustments["urgency_adjustment"] += 0.15
             
             if counterpart_success_rate < 0.3:
-                adjustments["trust_factor"] *= 0.8
-                adjustments["aggressiveness_adjustment"] += 0.1
+                base_adjustments["trust_factor"] *= 0.8
+                base_adjustments["aggressiveness_adjustment"] += 0.1
         
-        if agent_profile:
-            agent_rating = agent_profile.calculate_rating()
-            
-            if agent_rating == CreditRating.EXCELLENT:
-                adjustments["aggressiveness_adjustment"] -= 0.1
-                adjustments["compromise_adjustment"] += 0.05
-            elif agent_rating == CreditRating.POOR:
-                adjustments["aggressiveness_adjustment"] += 0.1
-        
-        for key in adjustments:
+        for key in base_adjustments:
             if key != "trust_factor":
-                adjustments[key] = max(-0.5, min(0.5, adjustments[key]))
+                base_adjustments[key] = max(-0.5, min(0.5, base_adjustments[key]))
             else:
-                adjustments[key] = max(0.1, min(0.95, adjustments[key]))
+                base_adjustments[key] = max(0.1, min(0.95, base_adjustments[key]))
         
-        return adjustments
+        return base_adjustments
     
-    def get_all_profiles(self) -> List[AgentCreditProfile]:
-        with self._lock:
+    async def get_all_profiles(self) -> List[AgentCreditProfile]:
+        async with self._lock:
             return list(self._profiles.values())
     
-    def get_statistics(self) -> Dict[str, Any]:
-        with self._lock:
+    async def get_statistics(self) -> Dict[str, Any]:
+        async with self._lock:
             profiles = list(self._profiles.values())
         
         if not profiles:
@@ -450,13 +496,13 @@ class CreditScoringEngine:
             "rating_distribution": rating_dist
         }
     
-    def export_profiles(self) -> List[Dict[str, Any]]:
-        with self._lock:
+    async def export_profiles(self) -> List[Dict[str, Any]]:
+        async with self._lock:
             return [p.to_dict() for p in self._profiles.values()]
     
-    def import_profiles(self, profiles_data: List[Dict[str, Any]]) -> int:
+    async def import_profiles(self, profiles_data: List[Dict[str, Any]]) -> int:
         imported = 0
-        with self._lock:
+        async with self._lock:
             for data in profiles_data:
                 try:
                     agent_id = data.get("agent_id")
@@ -490,4 +536,4 @@ class CreditScoringEngine:
         return imported
 
 
-credit_scoring_engine = CreditScoringEngine()
+credit_scoring_engine = AsyncCreditScoringEngine()

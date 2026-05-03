@@ -1,12 +1,14 @@
 """
-动态价格趋势预测模块
+动态价格趋势预测模块 - 异步安全版本
 基于历史交易数据预测价格走势，帮助智能体做出更明智的谈判决策
+
+重要：使用 asyncio.Lock 确保异步环境下的线程安全
 """
 from typing import Dict, Any, Optional, List, Tuple
 from pydantic import BaseModel, Field
 from datetime import datetime, timedelta
 from collections import defaultdict, deque
-import threading
+import asyncio
 import logging
 import math
 import random
@@ -143,13 +145,14 @@ class ExponentialSmoothingPredictor:
         return self._last_level + steps * (self._last_trend or 0.0)
 
 
-class DynamicPricePredictor:
+class AsyncDynamicPricePredictor:
     def __init__(self):
         self._historical_data: Dict[str, List[HistoricalPricePoint]] = defaultdict(list)
         self._all_transactions: List[HistoricalPricePoint] = []
         self._ma_analyzers: Dict[str, MovingAverageAnalyzer] = {}
         self._es_predictors: Dict[str, ExponentialSmoothingPredictor] = {}
-        self._lock = threading.RLock()
+        
+        self._lock: asyncio.Lock = asyncio.Lock()
         
         self._min_points_for_prediction = 5
         self._max_history_points = 1000
@@ -174,17 +177,17 @@ class DynamicPricePredictor:
             "toys": {11: 1.3, 12: 1.4, 6: 1.2},
         }
     
-    def record_transaction(self,
-                           price: float,
-                           product_category: str,
-                           product_id: Optional[str] = None,
-                           transaction_type: TransactionType = TransactionType.SALE,
-                           was_successful: Optional[bool] = None,
-                           discount_rate: Optional[float] = None,
-                           negotiation_rounds: Optional[int] = None) -> bool:
+    async def record_transaction(self,
+                                   price: float,
+                                   product_category: str,
+                                   product_id: Optional[str] = None,
+                                   transaction_type: TransactionType = TransactionType.SALE,
+                                   was_successful: Optional[bool] = None,
+                                   discount_rate: Optional[float] = None,
+                                   negotiation_rounds: Optional[int] = None) -> bool:
         
         try:
-            with self._lock:
+            async with self._lock:
                 point = HistoricalPricePoint(
                     timestamp=datetime.now(),
                     price=price,
@@ -220,8 +223,8 @@ class DynamicPricePredictor:
             logger.error(f"记录交易价格失败: {e}", exc_info=True)
             return False
     
-    def get_category_stats(self, category: str) -> Dict[str, Any]:
-        with self._lock:
+    async def get_category_stats(self, category: str) -> Dict[str, Any]:
+        async with self._lock:
             points = self._historical_data.get(category, [])
             
             if not points:
@@ -253,8 +256,8 @@ class DynamicPricePredictor:
             return (sorted_values[n//2 - 1] + sorted_values[n//2]) / 2
         return sorted_values[n//2]
     
-    def predict_price_trend(self, category: str) -> PricePredictionResult:
-        with self._lock:
+    async def predict_price_trend(self, category: str) -> PricePredictionResult:
+        async with self._lock:
             points = self._historical_data.get(category, [])
             base_price = self._category_base_prices.get(category, 200.0)
             
@@ -346,13 +349,14 @@ class DynamicPricePredictor:
                 recommendation=recommendation
             )
     
-    def get_market_overview(self) -> Dict[str, Any]:
-        with self._lock:
+    async def get_market_overview(self) -> Dict[str, Any]:
+        async with self._lock:
             categories = list(self._historical_data.keys())
         
         predictions = {}
         for category in categories:
-            predictions[category] = self.predict_price_trend(category).to_dict()
+            cat_prediction = await self.predict_price_trend(category)
+            predictions[category] = cat_prediction.to_dict()
         
         overall_stats = {
             "total_transactions": len(self._all_transactions),
@@ -368,8 +372,8 @@ class DynamicPricePredictor:
         
         return overall_stats
     
-    def get_price_bands(self, category: str, price: float) -> Dict[str, Any]:
-        stats = self.get_category_stats(category)
+    async def get_price_bands(self, category: str, price: float) -> Dict[str, Any]:
+        stats = await self.get_category_stats(category)
         
         if not stats.get("has_data"):
             base_price = self._category_base_prices.get(category, 200.0)
@@ -429,13 +433,13 @@ class DynamicPricePredictor:
             "sample_size": stats.get("sample_size", 0)
         }
     
-    def suggest_negotiation_strategy(self,
-                                      category: str,
-                                      current_price: float,
-                                      is_buyer: bool) -> Dict[str, Any]:
+    async def suggest_negotiation_strategy(self,
+                                             category: str,
+                                             current_price: float,
+                                             is_buyer: bool) -> Dict[str, Any]:
         
-        price_bands = self.get_price_bands(category, current_price)
-        prediction = self.predict_price_trend(category)
+        price_bands = await self.get_price_bands(category, current_price)
+        prediction = await self.predict_price_trend(category)
         
         base_strategy = {
             "target_price": current_price,
@@ -443,7 +447,9 @@ class DynamicPricePredictor:
             "walk_away_price": current_price,
             "aggressiveness": 0.5,
             "should_wait": False,
-            "recommendation": "按正常策略谈判"
+            "recommendation": "按正常策略谈判",
+            "price_bands": price_bands,
+            "prediction": prediction.to_dict()
         }
         
         if price_bands["sample_size"] < self._min_points_for_prediction:
@@ -548,21 +554,43 @@ class DynamicPricePredictor:
         
         return base_strategy
     
-    def export_data(self) -> Dict[str, Any]:
-        with self._lock:
+    async def export_data(self) -> Dict[str, Any]:
+        async with self._lock:
             return {
                 "categories": {
-                    cat: [p.to_dict() for p in points]
+                    cat: [
+                        {
+                            "timestamp": p.timestamp.isoformat(),
+                            "price": p.price,
+                            "product_category": p.product_category,
+                            "product_id": p.product_id,
+                            "transaction_type": p.transaction_type,
+                            "was_successful": p.was_successful,
+                            "discount_rate": p.discount_rate,
+                            "negotiation_rounds": p.negotiation_rounds
+                        }
+                        for p in points
+                    ]
                     for cat, points in self._historical_data.items()
                 },
-                "all_transactions": [p.to_dict() for p in self._all_transactions],
+                "all_transactions": [
+                    {
+                        "timestamp": p.timestamp.isoformat(),
+                        "price": p.price,
+                        "product_category": p.product_category,
+                        "product_id": p.product_id,
+                        "transaction_type": p.transaction_type,
+                        "was_successful": p.was_successful
+                    }
+                    for p in self._all_transactions
+                ],
                 "exported_at": datetime.now().isoformat()
             }
     
-    def import_data(self, data: Dict[str, Any]) -> int:
+    async def import_data(self, data: Dict[str, Any]) -> int:
         imported = 0
         
-        with self._lock:
+        async with self._lock:
             try:
                 for category, points_data in data.get("categories", {}).items():
                     for pd in points_data:
@@ -606,4 +634,4 @@ class DynamicPricePredictor:
         return imported
 
 
-price_predictor = DynamicPricePredictor()
+price_predictor = AsyncDynamicPricePredictor()
