@@ -247,7 +247,7 @@ class DataRecoveryManager:
                     rounds = neg.get('total_rounds', 0)
                     duration = neg.get('duration_seconds', 0)
                     
-                    for agent_id, role in [(buyer_id, 'buyer'), (seller_id, 'seller'):
+                    for agent_id, role in [(buyer_id, 'buyer'), (seller_id, 'seller')]:
                         if agent_id and agent_id in all_profiles:
                             profile = all_profiles[agent_id]
                             profile['total_negotiation_rounds'] += rounds

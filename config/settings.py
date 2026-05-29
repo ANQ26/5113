@@ -8,7 +8,7 @@ load_dotenv()
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Virtual Second-Hand Market"
-    VERSION: str = "2.0.0"
+    VERSION: str = "3.0.0"
     
     # LLM Settings
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
@@ -114,5 +114,38 @@ class Settings(BaseSettings):
     SIMULATION_DEFAULT_PRODUCTS: int = int(os.getenv("SIMULATION_DEFAULT_PRODUCTS", "10"))
     SIMULATION_DEFAULT_BUYERS: int = int(os.getenv("SIMULATION_DEFAULT_BUYERS", "20"))
     SIMULATION_DEFAULT_BUDGET: float = float(os.getenv("SIMULATION_DEFAULT_BUDGET", "5000"))
+
+    # Trading Mode Settings
+    AUCTION_ENABLED: bool = os.getenv("AUCTION_ENABLED", "true").lower() == "true"
+    AUCTION_DEFAULT_TYPE: str = os.getenv("AUCTION_DEFAULT_TYPE", "english")
+    AUCTION_DEFAULT_BIDDER_COUNT: int = int(os.getenv("AUCTION_DEFAULT_BIDDER_COUNT", "4"))
+    AUCTION_DEFAULT_MAX_ROUNDS: int = int(os.getenv("AUCTION_DEFAULT_MAX_ROUNDS", "20"))
+    AUCTION_MIN_INCREMENT: float = float(os.getenv("AUCTION_MIN_INCREMENT", "0.02"))
+    AUCTION_DUTCH_DECREMENT: float = float(os.getenv("AUCTION_DUTCH_DECREMENT", "0.05"))
+
+    GROUP_BUY_ENABLED: bool = os.getenv("GROUP_BUY_ENABLED", "true").lower() == "true"
+    GROUP_BUY_MIN_PARTICIPANTS: int = int(os.getenv("GROUP_BUY_MIN_PARTICIPANTS", "3"))
+    GROUP_BUY_MAX_PARTICIPANTS: int = int(os.getenv("GROUP_BUY_MAX_PARTICIPANTS", "50"))
+    GROUP_BUY_DEFAULT_DURATION_HOURS: int = int(os.getenv("GROUP_BUY_DEFAULT_DURATION_HOURS", "24"))
+
+    # Review System Settings
+    REVIEW_SYSTEM_ENABLED: bool = os.getenv("REVIEW_SYSTEM_ENABLED", "true").lower() == "true"
+    REVIEW_AUTO_ON_DEAL: bool = os.getenv("REVIEW_AUTO_ON_DEAL", "true").lower() == "true"
+
+    # Authenticity Verification Settings
+    AUTHENTICITY_VERIFICATION_ENABLED: bool = os.getenv("AUTHENTICITY_VERIFICATION_ENABLED", "true").lower() == "true"
+    AUTHENTICITY_AUTO_ON_PUBLISH: bool = os.getenv("AUTHENTICITY_AUTO_ON_PUBLISH", "true").lower() == "true"
+
+    # Negotiation Replay Settings
+    REPLAY_ENABLED: bool = os.getenv("REPLAY_ENABLED", "true").lower() == "true"
+    REPLAY_MAX_EVENTS: int = int(os.getenv("REPLAY_MAX_EVENTS", "500"))
+
+    # Multilingual Settings
+    MULTILINGUAL_ENABLED: bool = os.getenv("MULTILINGUAL_ENABLED", "true").lower() == "true"
+    MULTILINGUAL_DEFAULT_LANGUAGE: str = os.getenv("MULTILINGUAL_DEFAULT_LANGUAGE", "zh-CN")
+
+    # Publisher Agent Settings
+    PUBLISHER_AGENT_ENABLED: bool = os.getenv("PUBLISHER_AGENT_ENABLED", "true").lower() == "true"
+    PUBLISHER_AUTO_PUBLISH_COUNT: int = int(os.getenv("PUBLISHER_AUTO_PUBLISH_COUNT", "5"))
 
 settings = Settings()

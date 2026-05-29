@@ -1,8 +1,16 @@
 """
-虚拟二手交易市场 - 主入口文件 (v2.0)
+虚拟二手交易市场 - 主入口文件 (v3.0)
 高并发多智能体谈判系统
 
-新增功能 (v2.0):
+新增功能 (v3.0):
+- 智能体自主发布商品
+- 多模式交易（议价+拍卖+团购）
+- 交易评价口碑体系
+- 商品真伪验证模拟
+- 历史谈判全程回放
+- 多语言自然语言谈判
+
+v2.0 功能:
 - 智能体信用评分系统
 - 动态价格趋势预测
 - 交易风险预警
@@ -23,6 +31,7 @@ import asyncio
 import logging
 import argparse
 import traceback
+import random
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +41,7 @@ from agents.factory import AgentFactory
 from agents.personality import PersonalityType, PersonalityFactory
 from agents.buyer import BuyerAgent
 from agents.seller import SellerAgent
+from agents.publisher import PublisherAgent, PublisherAgentFactory
 from products.manager import product_manager
 from products.product import ProductCategory, ProductCondition, ProductStatus
 from matching.matcher import matching_engine, BuyerPreference, MatchResult
@@ -39,11 +49,17 @@ from matching.tag_matcher import enhanced_matching_engine, TagInfo, TagDimension
 from negotiation.engine import negotiation_engine, llm_service
 from negotiation.context import NegotiationContext
 from negotiation.style_learner import negotiation_style_learner, StrategyType, AdaptationRecommendation
+from negotiation.replay import negotiation_replay_manager, ReplayEventType
+from negotiation.multilingual import multilingual_negotiator, NegotiationLanguage
 from websocket_server.server import ws_server, connection_manager
 from websocket_server.handlers import WebSocketMessage, EventType
 from visualization.heatmap import heatmap_generator, TransactionData
 from data.persistence import data_persistence
 from data.recovery import data_recovery_manager, RecoveryResult, DataRecoveryStatus
+from trading.auction import auction_engine, AuctionType, AuctionStatus
+from trading.group_buy import group_buy_engine, GroupBuyTier
+from trading.review_system import review_system
+from trading.authenticity import authenticity_verifier
 
 if settings.CREDIT_SYSTEM_ENABLED:
     from agents.credit import credit_scoring_engine, CreditRating
@@ -263,6 +279,30 @@ class EnhancedMarketSimulator:
             
             if settings.PRICE_PREDICTION_ENABLED:
                 self._update_price_prediction(context, final_price)
+
+            try:
+                asyncio.create_task(negotiation_replay_manager.end_recording(
+                    negotiation_id=context.negotiation_id,
+                    outcome="deal_made",
+                    final_price=final_price
+                ))
+            except Exception:
+                pass
+
+            try:
+                asyncio.create_task(self.auto_review_transaction(
+                    transaction_id=context.negotiation_id,
+                    buyer_id=context.buyer_id,
+                    buyer_name=context.buyer_name,
+                    seller_id=context.seller_id,
+                    seller_name=context.seller_name,
+                    final_price=final_price,
+                    initial_price=context.initial_price,
+                    negotiation_rounds=context.current_round,
+                    successful=True
+                ))
+            except Exception:
+                pass
             
             logger.info(f"[热力图] 已记录交易数据")
             
@@ -803,7 +843,20 @@ class EnhancedMarketSimulator:
                                 buyer=buyer,
                                 seller=seller
                             )
-                            
+
+                            try:
+                                asyncio.create_task(negotiation_replay_manager.start_recording(
+                                    product_id=product.product_id,
+                                    product_name=product.name,
+                                    buyer_id=buyer.agent_id,
+                                    buyer_name=buyer.name,
+                                    seller_id=seller.agent_id,
+                                    seller_name=seller.name,
+                                    negotiation_id=context.negotiation_id
+                                ))
+                            except Exception:
+                                pass
+
                             task = negotiation_engine.run_negotiation_async(
                                 context=context,
                                 buyer=buyer,
@@ -842,7 +895,7 @@ class EnhancedMarketSimulator:
             if settings.DATA_SAVE_ENABLED:
                 data_persistence.save_to_file()
             
-            stats = self.get_enhanced_market_stats()
+            stats = await self.get_enhanced_market_stats()
             logger.info(f"市场统计: {stats}")
             
             return results
@@ -851,7 +904,219 @@ class EnhancedMarketSimulator:
             logger.error(f"批量模拟失败: {e}", exc_info=True)
             return []
     
-    def get_enhanced_market_stats(self) -> Dict[str, Any]:
+    async def run_auction_simulation(self, product_id: str, auction_type: AuctionType = AuctionType.ENGLISH,
+                                      bidder_count: int = 4, max_rounds: int = 15) -> Optional[Dict[str, Any]]:
+        try:
+            product = product_manager.get_product(product_id)
+            if not product:
+                logger.error(f"商品不存在: {product_id}")
+                return None
+
+            session = await auction_engine.create_auction(
+                product_id=product_id,
+                product_name=product.name,
+                seller_id=product.seller_id,
+                seller_name=product.seller_name,
+                starting_price=product.listed_price * 0.7,
+                reserve_price=product.listed_price * 0.8,
+                auction_type=auction_type,
+                max_rounds=max_rounds
+            )
+
+            for i in range(bidder_count):
+                budget = product.listed_price * random.uniform(0.6, 1.5)
+                personality = random.choice(["stingy", "generous", "rational", "impulsive"])
+                await auction_engine.register_bidder(
+                    auction_id=session.auction_id,
+                    bidder_id=f"bidder_{i}",
+                    bidder_name=f"竞拍者{i+1}",
+                    budget=budget,
+                    personality=personality
+                )
+
+            result = await auction_engine.run_auction_simulation(session.auction_id)
+
+            if result and result.status == AuctionStatus.COMPLETED:
+                logger.info(f"[拍卖] 成交! 赢家: {result.winner_name}, 价格: {result.final_price}")
+                if settings.CREDIT_SYSTEM_ENABLED:
+                    pass
+            else:
+                logger.info(f"[拍卖] 未能成交")
+
+            return result.to_dict() if result else None
+
+        except Exception as e:
+            logger.error(f"拍卖模拟失败: {e}", exc_info=True)
+            return None
+
+    async def run_group_buy_simulation(self, product_id: str, potential_buyer_count: int = 15) -> Optional[Dict[str, Any]]:
+        try:
+            product = product_manager.get_product(product_id)
+            if not product:
+                logger.error(f"商品不存在: {product_id}")
+                return None
+
+            tiers = [
+                GroupBuyTier(3, 5, 0.05, "3人团"),
+                GroupBuyTier(5, 10, 0.10, "5人团"),
+                GroupBuyTier(10, 20, 0.15, "10人团"),
+            ]
+
+            session = await group_buy_engine.create_group_buy(
+                product_id=product_id,
+                product_name=product.name,
+                seller_id=product.seller_id,
+                seller_name=product.seller_name,
+                original_price=product.listed_price,
+                tiers=tiers
+            )
+
+            potential_buyers = []
+            for i in range(potential_buyer_count):
+                budget = product.listed_price * random.uniform(0.5, 1.3)
+                personality = random.choice(["stingy", "generous", "rational", "impulsive"])
+                potential_buyers.append({
+                    "agent_id": f"group_buyer_{i}",
+                    "agent_name": f"拼团者{i+1}",
+                    "budget": budget,
+                    "personality": personality
+                })
+
+            result = await group_buy_engine.run_group_buy_simulation(
+                group_id=session.group_id,
+                potential_buyers=potential_buyers
+            )
+
+            if result and result.status.value == "completed":
+                logger.info(f"[团购] 成团! {len(result.participants)}人, 价格: {result.final_price}")
+            else:
+                logger.info(f"[团购] 拼团失败")
+
+            return result.to_dict() if result else None
+
+        except Exception as e:
+            logger.error(f"团购模拟失败: {e}", exc_info=True)
+            return None
+
+    async def auto_publish_products(self, count: int = 5) -> List[Dict[str, Any]]:
+        try:
+            import random
+            publishers = []
+            results = []
+
+            for i in range(count):
+                publisher = PublisherAgentFactory.create_publisher(
+                    personality_type=random.choice(list(PersonalityType))
+                )
+                publishers.append(publisher)
+
+            for publisher in publishers:
+                try:
+                    product = publisher.publish_product()
+                    if product:
+                        logger.info(f"[自主发布] {publisher.name} 发布商品: {product.name}, 价格: {product.listed_price}")
+
+                        report = await authenticity_verifier.verify_product(
+                            product_id=product.product_id,
+                            product_name=product.name,
+                            seller_id=product.seller_id,
+                            product_category=product.category.value if hasattr(product.category, 'value') else str(product.category),
+                            claimed_brand=""
+                        )
+                        logger.info(f"[真伪验证] {product.name}: {report.authenticity_level.value} (评分: {report.overall_score:.2f})")
+
+                        results.append({
+                            "product": product.to_dict() if hasattr(product, 'to_dict') else str(product),
+                            "authenticity": report.to_dict()
+                        })
+                except Exception as e:
+                    logger.error(f"智能体 {publisher.name} 发布商品失败: {e}")
+
+            return results
+
+        except Exception as e:
+            logger.error(f"自主发布商品失败: {e}", exc_info=True)
+            return []
+
+    async def submit_transaction_review(self, transaction_id: str, reviewer_id: str,
+                                         reviewer_name: str, reviewee_id: str, reviewee_name: str,
+                                         ratings: Dict[str, float], tags: List[str] = None,
+                                         comment: str = "", reviewer_role: str = "buyer") -> Optional[Dict[str, Any]]:
+        try:
+            review = await review_system.submit_review(
+                transaction_id=transaction_id,
+                reviewer_id=reviewer_id,
+                reviewer_name=reviewer_name,
+                reviewee_id=reviewee_id,
+                reviewee_name=reviewee_name,
+                ratings=ratings,
+                tags=tags or [],
+                comment=comment,
+                reviewer_role=reviewer_role
+            )
+            return review.to_dict() if review else None
+        except Exception as e:
+            logger.error(f"提交评价失败: {e}", exc_info=True)
+            return None
+
+    async def auto_review_transaction(self, transaction_id: str, buyer_id: str, buyer_name: str,
+                                       seller_id: str, seller_name: str,
+                                       final_price: float, initial_price: float,
+                                       negotiation_rounds: int, successful: bool) -> Dict[str, Any]:
+        try:
+            transaction_data = {
+                "negotiation_rounds": negotiation_rounds,
+                "final_price_ratio": final_price / max(1, initial_price),
+                "successful": successful
+            }
+
+            buyer_review = await review_system.generate_auto_review(
+                transaction_id=transaction_id,
+                reviewer_id=buyer_id,
+                reviewer_name=buyer_name,
+                reviewee_id=seller_id,
+                reviewee_name=seller_name,
+                transaction_data=transaction_data,
+                reviewer_role="buyer"
+            )
+
+            seller_review = await review_system.generate_auto_review(
+                transaction_id=transaction_id,
+                reviewer_id=seller_id,
+                reviewer_name=seller_name,
+                reviewee_id=buyer_id,
+                reviewee_name=buyer_name,
+                transaction_data=transaction_data,
+                reviewer_role="seller"
+            )
+
+            result = {
+                "buyer_review": buyer_review.to_dict() if buyer_review else None,
+                "seller_review": seller_review.to_dict() if seller_review else None
+            }
+
+            logger.info(f"[自动评价] 交易 {transaction_id} 已生成双向评价")
+            return result
+
+        except Exception as e:
+            logger.error(f"自动评价失败: {e}", exc_info=True)
+            return {}
+
+    async def get_negotiation_replay(self, negotiation_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            recording = await negotiation_replay_manager.get_recording(negotiation_id)
+            if recording:
+                analysis = await negotiation_replay_manager.analyze_recording(negotiation_id)
+                return {
+                    "recording": recording,
+                    "analysis": analysis
+                }
+            return None
+        except Exception as e:
+            logger.error(f"获取谈判回放失败: {e}", exc_info=True)
+            return None
+
+    async def get_enhanced_market_stats(self) -> Dict[str, Any]:
         try:
             base_stats = self.get_market_stats()
             
@@ -880,6 +1145,42 @@ class EnhancedMarketSimulator:
             if settings.RISK_MONITORING_ENABLED:
                 risk_stats = risk_warning_engine.get_risk_statistics()
                 enhanced_stats["enhanced_features"]["risk_monitoring"] = risk_stats
+            
+            try:
+                auction_stats = await auction_engine.get_statistics()
+                enhanced_stats["enhanced_features"]["auction"] = auction_stats
+            except Exception:
+                pass
+
+            try:
+                group_buy_stats = await group_buy_engine.get_statistics()
+                enhanced_stats["enhanced_features"]["group_buy"] = group_buy_stats
+            except Exception:
+                pass
+
+            try:
+                review_stats = await review_system.get_statistics()
+                enhanced_stats["enhanced_features"]["review_system"] = review_stats
+            except Exception:
+                pass
+
+            try:
+                authenticity_stats = await authenticity_verifier.get_statistics()
+                enhanced_stats["enhanced_features"]["authenticity"] = authenticity_stats
+            except Exception:
+                pass
+
+            try:
+                replay_stats = await negotiation_replay_manager.get_statistics()
+                enhanced_stats["enhanced_features"]["replay"] = replay_stats
+            except Exception:
+                pass
+
+            try:
+                multilingual_stats = await multilingual_negotiator.get_statistics()
+                enhanced_stats["enhanced_features"]["multilingual"] = multilingual_stats
+            except Exception:
+                pass
             
             health_check = data_recovery_manager.get_system_health_check()
             enhanced_stats["system_health"] = health_check
@@ -949,11 +1250,11 @@ class EnhancedMarketSimulator:
 
 
 async def main():
-    parser = argparse.ArgumentParser(description="虚拟二手交易市场模拟器 (v2.0)")
+    parser = argparse.ArgumentParser(description="虚拟二手交易市场模拟器 (v3.0)")
     
     parser.add_argument("--mode", type=str, default="simulate", 
-                       choices=["simulate", "server", "single", "stats", "test", "health", "export"],
-                       help="运行模式: simulate(批量模拟), server(启动服务器), single(单谈判测试), stats(查看统计), test(功能测试), health(健康检查), export(导出状态)")
+                       choices=["simulate", "server", "single", "stats", "test", "health", "export", "auction", "groupbuy", "publish", "multilingual"],
+                       help="运行模式: simulate(批量模拟), server(启动服务器), single(单谈判测试), stats(查看统计), test(功能测试), health(健康检查), export(导出状态), auction(拍卖模拟), groupbuy(团购模拟), publish(智能体自主发布), multilingual(多语言谈判测试)")
     
     parser.add_argument("--products", type=int, default=settings.SIMULATION_DEFAULT_PRODUCTS,
                        help="商品数量 (默认: %(default)s)")
@@ -1016,7 +1317,7 @@ async def main():
                     await simulator.run_single_negotiation(products[0].product_id, args.budget)
                     
         elif args.mode == "stats":
-            stats = simulator.get_enhanced_market_stats()
+            stats = await simulator.get_enhanced_market_stats()
             print("\n=== 市场统计 (增强版) ===")
             import json
             print(json.dumps(stats, indent=2, ensure_ascii=False, default=str))
@@ -1041,6 +1342,73 @@ async def main():
             else:
                 print("✗ 导出失败")
             
+        elif args.mode == "auction":
+            simulator.create_sample_products(3)
+            products = product_manager.list_products(limit=3)
+            if products:
+                import json
+                for product in products:
+                    print(f"\n=== 拍卖模拟: {product.name} (原价: {product.listed_price}) ===")
+                    result = await simulator.run_auction_simulation(product.product_id, AuctionType.ENGLISH, 4)
+                    if result:
+                        print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+
+                print(f"\n=== 拍卖模拟: 荷兰式拍卖 ===")
+                result = await simulator.run_auction_simulation(products[0].product_id, AuctionType.DUTCH, 4)
+                if result:
+                    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+
+                print(f"\n=== 拍卖模拟: 密封拍卖 ===")
+                result = await simulator.run_auction_simulation(products[0].product_id, AuctionType.SEALED, 4)
+                if result:
+                    print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+
+        elif args.mode == "groupbuy":
+            simulator.create_sample_products(3)
+            products = product_manager.list_products(limit=3)
+            if products:
+                import json
+                for product in products:
+                    print(f"\n=== 团购模拟: {product.name} (原价: {product.listed_price}) ===")
+                    result = await simulator.run_group_buy_simulation(product.product_id, 12)
+                    if result:
+                        print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+
+        elif args.mode == "publish":
+            import json
+            print(f"\n=== 智能体自主发布商品 ===")
+            results = await simulator.auto_publish_products(5)
+            for r in results:
+                print(f"商品: {r['product'].get('name', 'N/A')}")
+                print(f"  真伪: {r['authenticity'].get('authenticity_level', 'N/A')}")
+                print(f"  评分: {r['authenticity'].get('overall_score', 0):.2f}")
+
+        elif args.mode == "multilingual":
+            import json
+            print(f"\n=== 多语言谈判测试 ===")
+            languages = multilingual_negotiator.get_supported_languages()
+            print(f"支持的语言: {len(languages)}种")
+            for lang in languages:
+                print(f"  - {lang['code']}: {lang['name']}")
+
+            test_langs = [NegotiationLanguage.ZH_CN, NegotiationLanguage.EN_US, NegotiationLanguage.JA_JP]
+            for lang in test_langs:
+                print(f"\n--- {lang.value} ---")
+                for personality in ["stingy", "generous", "rational", "impulsive"]:
+                    prompt = multilingual_negotiator.build_negotiation_prompt(
+                        personality=personality,
+                        role="buyer",
+                        language=lang,
+                        product_name="iPhone 13 Pro",
+                        product_price=5000,
+                        budget=4000,
+                        round_num=1,
+                        max_rounds=10,
+                        opponent_last_message="这个价格已经很便宜了",
+                        current_offer=4500
+                    )
+                    print(f"  [{personality}] 开场白: {multilingual_negotiator.get_opening_message(personality, 'buyer', lang)}")
+
         elif args.mode == "test":
             logger.info("=== 功能测试模式 (增强版 v2.0) ===")
             
@@ -1085,7 +1453,7 @@ async def main():
                 if result:
                     print(f"谈判结果: {'成功' if result.get('success') else '失败'}")
             
-            stats = simulator.get_enhanced_market_stats()
+            stats = await simulator.get_enhanced_market_stats()
             print("\n=== 最终统计 ===")
             import json
             print(json.dumps(stats, indent=2, ensure_ascii=False, default=str))

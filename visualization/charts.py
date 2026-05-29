@@ -269,7 +269,7 @@ class ChartGenerator:
     def generate_market_dashboard(self) -> Dict[str, Any]:
         product_stats = product_manager.get_statistics()
         negotiation_stats = negotiation_engine.get_statistics()
-        
+
         return {
             "product_stats": product_stats,
             "negotiation_stats": negotiation_stats,
@@ -277,6 +277,188 @@ class ChartGenerator:
                 "price_trend": self.generate_price_trend_chart(),
                 "success_rate": self.generate_success_rate_chart(),
                 "category_distribution": self.generate_category_distribution_chart()
+            }
+        }
+
+    def generate_replay_price_chart(self, price_history: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not price_history:
+            return {"error": "No price history data"}
+
+        buyer_prices = [(i, p["price"]) for i, p in enumerate(price_history) if p.get("speaker_role") == "buyer"]
+        seller_prices = [(i, p["price"]) for i, p in enumerate(price_history) if p.get("speaker_role") == "seller"]
+
+        fig = go.Figure()
+
+        if seller_prices:
+            fig.add_trace(go.Scatter(
+                x=[p[0] for p in seller_prices],
+                y=[p[1] for p in seller_prices],
+                mode="lines+markers",
+                name="卖家报价",
+                line=dict(color="#d62728", width=2),
+                marker=dict(size=8, symbol="triangle-up")
+            ))
+
+        if buyer_prices:
+            fig.add_trace(go.Scatter(
+                x=[p[0] for p in buyer_prices],
+                y=[p[1] for p in buyer_prices],
+                mode="lines+markers",
+                name="买家出价",
+                line=dict(color="#1f77b4", width=2),
+                marker=dict(size=8, symbol="triangle-down")
+            ))
+
+        fig.update_layout(
+            title="谈判价格收敛图",
+            xaxis_title="报价轮次",
+            yaxis_title="价格（元）",
+            template="plotly_white",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        )
+
+        all_prices = [p["price"] for p in price_history]
+        return {
+            "figure": fig.to_dict(),
+            "stats": {
+                "total_price_points": len(price_history),
+                "start_spread": (seller_prices[0][1] - buyer_prices[0][1]) if seller_prices and buyer_prices else 0,
+                "final_spread": abs(all_prices[-1] - all_prices[-2]) if len(all_prices) >= 2 else 0,
+                "price_range": {"min": min(all_prices), "max": max(all_prices)}
+            }
+        }
+
+    def generate_replay_timeline_chart(self, events: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not events:
+            return {"error": "No event data"}
+
+        color_map = {
+            "opening": "#2ca02c",
+            "offer": "#1f77b4",
+            "counter_offer": "#ff7f0e",
+            "acceptance": "#2ca02c",
+            "rejection": "#d62728",
+            "concession": "#9467bd",
+            "threat": "#e377c2",
+            "deadline": "#7f7f7f",
+            "emotion": "#bcbd22",
+            "strategy_change": "#17becf",
+            "walk_away": "#d62728",
+            "closing": "#2ca02c",
+        }
+
+        x_vals = []
+        y_vals = []
+        colors = []
+        texts = []
+        sizes = []
+
+        for i, event in enumerate(events):
+            event_type = event.get("event_type", "unknown")
+            speaker = event.get("speaker_name", "")
+            role = event.get("speaker_role", "")
+
+            x_vals.append(i)
+            y_vals.append(1 if role == "seller" else 0)
+            colors.append(color_map.get(event_type, "#7f7f7f"))
+            content = event.get("content", "")
+            texts.append(f"{speaker}: {content[:30]}..." if len(content) > 30 else f"{speaker}: {content}")
+            sizes.append(14 if event_type in ("acceptance", "rejection", "walk_away", "threat") else 10)
+
+        fig = go.Figure()
+
+        fig.add_trace(go.Scatter(
+            x=x_vals,
+            y=y_vals,
+            mode="markers+text",
+            marker=dict(size=sizes, color=colors, line=dict(width=1, color="black")),
+            text=[f"#{i}" for i in range(len(events))],
+            textposition="top center",
+            hovertext=texts,
+            hoverinfo="text"
+        ))
+
+        fig.update_layout(
+            title="谈判事件时间轴",
+            xaxis_title="事件序号",
+            yaxis=dict(
+                tickmode="array",
+                tickvals=[0, 1],
+                ticktext=["买家", "卖家"],
+                range=[-0.5, 1.5]
+            ),
+            template="plotly_white",
+            showlegend=False,
+            height=300
+        )
+
+        event_type_counts = {}
+        for e in events:
+            t = e.get("event_type", "unknown")
+            event_type_counts[t] = event_type_counts.get(t, 0) + 1
+
+        return {
+            "figure": fig.to_dict(),
+            "stats": {
+                "total_events": len(events),
+                "event_type_distribution": event_type_counts
+            }
+        }
+
+    def generate_replay_sentiment_chart(self, sentiment_history: List[Dict[str, Any]]) -> Dict[str, Any]:
+        if not sentiment_history:
+            return {"error": "No sentiment data"}
+
+        buyer_sentiments = [(i, s["sentiment"]) for i, s in enumerate(sentiment_history) if s.get("speaker_role") == "buyer"]
+        seller_sentiments = [(i, s["sentiment"]) for i, s in enumerate(sentiment_history) if s.get("speaker_role") == "seller"]
+
+        fig = go.Figure()
+
+        if buyer_sentiments:
+            fig.add_trace(go.Scatter(
+                x=[s[0] for s in buyer_sentiments],
+                y=[s[1] for s in buyer_sentiments],
+                mode="lines+markers",
+                name="买家情绪",
+                line=dict(color="#1f77b4", width=2),
+                marker=dict(size=6),
+                fill="tozeroy",
+                fillcolor="rgba(31,119,180,0.1)"
+            ))
+
+        if seller_sentiments:
+            fig.add_trace(go.Scatter(
+                x=[s[0] for s in seller_sentiments],
+                y=[s[1] for s in seller_sentiments],
+                mode="lines+markers",
+                name="卖家情绪",
+                line=dict(color="#d62728", width=2),
+                marker=dict(size=6),
+                fill="tozeroy",
+                fillcolor="rgba(214,39,40,0.1)"
+            ))
+
+        fig.add_hline(y=0.5, line_dash="dash", line_color="gray", annotation_text="中性线")
+
+        fig.update_layout(
+            title="谈判情绪变化图",
+            xaxis_title="事件序号",
+            yaxis_title="情绪值（0=消极, 1=积极）",
+            yaxis=dict(range=[0, 1]),
+            template="plotly_white",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        )
+
+        all_sentiments = [s["sentiment"] for s in sentiment_history]
+        return {
+            "figure": fig.to_dict(),
+            "stats": {
+                "avg_sentiment": round(sum(all_sentiments) / len(all_sentiments), 3),
+                "min_sentiment": min(all_sentiments),
+                "max_sentiment": max(all_sentiments),
+                "sentiment_volatility": round(
+                    sum(abs(all_sentiments[i] - all_sentiments[i-1]) for i in range(1, len(all_sentiments))) / max(1, len(all_sentiments)-1), 3
+                ) if len(all_sentiments) > 1 else 0
             }
         }
 
